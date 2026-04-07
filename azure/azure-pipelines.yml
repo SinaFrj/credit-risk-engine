@@ -1,0 +1,68 @@
+trigger:
+  branches:
+    include: [main]
+  paths:
+    exclude: ["*.md", "notebooks/**"]
+
+variables:
+  IMAGE_NAME: credit-risk-engine
+  TAG: $(Build.BuildId)
+
+stages:
+- stage: CI
+  jobs:
+  - job: TestAndBuild
+    pool: { vmImage: ubuntu-latest }
+    steps:
+    - task: UsePythonVersion@0
+      inputs: { versionSpec: "3.11" }
+    - script: pip install -r requirements.txt && pip install ruff
+      displayName: Install
+    - script: ruff check . --select E,F,W --ignore E501
+      displayName: Lint
+    - script: |
+        pytest tests/ -v --tb=short --junitxml=$(Build.ArtifactStagingDirectory)/results.xml -m "not integration"
+      displayName: Unit tests
+      env: { SNOWFLAKE_ACCOUNT: dummy, SNOWFLAKE_USER: dummy, SNOWFLAKE_PASSWORD: dummy }
+    - task: PublishTestResults@2
+      inputs: { testResultsFormat: JUnit, testResultsFiles: "$(Build.ArtifactStagingDirectory)/results.xml" }
+      condition: always()
+    - task: Docker@2
+      displayName: Build & push
+      condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      inputs:
+        command: buildAndPush
+        containerRegistry: acr-service-connection
+        repository: $(IMAGE_NAME)
+        tags: |
+          $(TAG)
+          latest
+
+- stage: Deploy
+  dependsOn: CI
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployToACA
+    environment: production
+    pool: { vmImage: ubuntu-latest }
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureCLI@2
+            displayName: Deploy to Container Apps
+            inputs:
+              azureSubscription: azure-service-connection
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az containerapp update \
+                  --name $(CONTAINER_APP_NAME) \
+                  --resource-group $(AZURE_RESOURCE_GROUP) \
+                  --image $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(TAG) \
+                  --set-env-vars SNOWFLAKE_ACCOUNT=$(SNOWFLAKE_ACCOUNT) \
+                                 SNOWFLAKE_USER=$(SNOWFLAKE_USER) \
+                                 SNOWFLAKE_PASSWORD=$(SNOWFLAKE_PASSWORD)
+                FQDN=$(az containerapp show --name $(CONTAINER_APP_NAME) --resource-group $(AZURE_RESOURCE_GROUP) --query properties.configuration.ingress.fqdn -o tsv)
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://$FQDN/health)
+                [ "$STATUS" = "200" ] || exit 1
